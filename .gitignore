@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+lakehouse/
+artifacts/
+spark-warehouse/
+.databricks/
+.env
+data/inbox/demo*.xml
+/sales.html

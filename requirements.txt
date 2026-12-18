@@ -1,6 +1,6 @@
-# For local development & testing
-pyspark==3.5.1
-pyyaml==6.0.1
-delta-spark==3.2.0
-pytest==8.3.2
-spark-xml==0.16.1
+pyspark==4.1.4
+deltalake==1.7.0
+pyarrow==26.0.1
+pytest==9.2.0
+ruff==0.17.8
+pytz==2025.2

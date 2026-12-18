@@ -1,0 +1,34 @@
+bundle:
+  name: retail-xml-reconciliation
+
+variables:
+  cluster_id:
+    description: Existing Unity Catalog cluster ID
+  catalog:
+    default: retail_demo
+
+sync:
+  exclude:
+    - data/**
+    - examples/**
+    - tests/**
+
+resources:
+  jobs:
+    reconcile:
+      name: Retail XML reconciliation
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: ingest_and_reconcile
+          existing_cluster_id: ${var.cluster_id}
+          notebook_task:
+            notebook_path: ./notebooks/01_reconcile.py
+            base_parameters:
+              catalog: ${var.catalog}
+          max_retries: 1
+          min_retry_interval_millis: 30000
+
+targets:
+  dev:
+    default: true
+    mode: development

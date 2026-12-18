@@ -1,188 +1,76 @@
+# Retail XML reconciliation with PySpark and Delta Lake
 
-# 🛍️ Retail XML Streaming Pipeline (Databricks + Delta Lake + Medallion)
+**Can a store resend yesterday’s transactions without inflating today’s sales?** This project turns nested XML receipts into daily store totals and explains every excluded record. The demo covers a retry, a split payment across card and UPI, and a payment short by ₹0.01.
 
-A **retail-focused XML streaming pipeline** built with **Databricks Structured Streaming, Auto Loader, Delta Lake, Unity Catalog, and the Medallion Architecture (Raw → Bronze → Silver → Gold).**
+[View the sample report](examples/sales.html) · [Deployment guide](DEPLOY.md) · [Interview notes](INTERVIEW.md)
 
-This project demonstrates:
-- **XML ingestion** with Databricks Auto Loader
-- **Delta Lake** for ACID, schema evolution, and time travel
-- **Unity Catalog** for secure, governed data access
-- **OOP Concepts** (abstraction, inheritance, decorators)
-- **End-to-End Medallion Architecture**
-- **Local development** (VS Code, PySpark) + **Databricks-ready deployment**
-
----
-
-## 📂 Project Structure
-
-```
-retail-xml-streaming-pipeline/
-├── .vscode/                 # VS Code config (Python, Debugging)
-├── conf/                    # Configurations
-│   └── config.yaml
-├── data/raw/xml_drop/       # Sample retail XML (landing zone)
-├── lakehouse/               # Local Delta outputs (created at runtime)
-├── notebooks/               # Databricks SQL setup (Unity Catalog + Tables)
-├── scripts/                 # Dev helpers
-├── src/                     # Modularized pipeline code
-│   ├── streaming_job.py     # Entrypoint job
-│   └── pipeline/
-│       ├── base.py          # Abstract base classes (Abstraction)
-│       ├── readers/         # XML Auto Loader (Inheritance)
-│       ├── transformers/    # Bronze → Silver → Gold transformations
-│       ├── writers/         # Delta sink writer
-│       ├── schemas.py       # XML schema & DDLs
-│       └── utils/decorators.py # Logging, timing, schema validation
-└── tests/                   # PyTest unit tests
+```mermaid
+flowchart LR
+  A[XML landing volume] -->|Auto Loader| B[(Bronze documents)]
+  B --> C{Validate and reconcile}
+  C -->|Invalid or repeated| Q[(Quarantine)]
+  C -->|Unique and balanced| O[(Orders)]
+  C --> L[(Line items)]
+  C --> P[(Payments)]
+  O --> G[(Daily store sales)]
 ```
 
----
+## Run the demo
 
-## 🏗️ Medallion Flow
+Use Python 3.12 and JDK 17 with JAVA_HOME set. From the repository root in PowerShell, run
 
-1. **Raw** – XML files land in `data/raw/xml_drop/` (or ADLS/ABFSS in Databricks).
-2. **Bronze** – XML ingested via **Auto Loader** into Delta.
-3. **Silver** – Flatten & normalize (Orders, Line Items, Payments).
-4. **Gold** – Business aggregates (e.g., Daily Store Sales).
-
----
-
-## 🚀 Quick Start (Local)
-
-```bash
-# 1. Setup environment
-python -m venv venv
-source venv/bin/activate   # (Windows: venv\Scripts\activate)
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Run local demo (single pass)
-python src/streaming_job.py --env local --trigger once
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m retail.local
 ```
 
-📌 Outputs:
-- Bronze → `./lakehouse/bronze/transactions`
-- Silver → `./lakehouse/silver/{orders,line_items,payments}`
-- Gold → `./lakehouse/gold/daily_store_sales`
+On macOS or Linux, activate the environment with `source .venv/bin/activate`. On Windows, you can also run `.venv\Scripts\python.exe` directly. A warning about winutils may appear. The local writer uses delta-rs and needs no Hadoop executable.
 
-Inspect:
-```python
-spark.read.format("delta").load("./lakehouse/silver/orders").show()
+The first run produces **₹587.08** across two orders. Now simulate a second arrival.
+
+```powershell
+Copy-Item examples/demo*.xml data/inbox/
+Copy-Item data/inbox/retail_txn_0001.xml data/inbox/demo_retry.xml
+python -m retail.local
+python -m retail.local
+python -m retail.report
+Start-Process sales.html
 ```
 
-Simulate new XML arriving:
-```bash
-python scripts/dev_send_test_file.py --id 3
-python src/streaming_job.py --env local --trigger once
+| Verified local result | First load | Second load | Replay |
+|---|---:|---:|---:|
+| New XML documents | 2 | 3 | 0 |
+| Accepted orders | 2 | 3 | 3 |
+| Line items | 3 | 5 | 5 |
+| Payments | 2 | 4 | 4 |
+| Quarantined records | 0 | 2 | 2 |
+| Collected including tax | ₹587.08 | ₹1,033.08 | ₹1,033.08 |
+
+The split payment contributes ₹446 once. Its timestamp is 20:15 UTC on September 26, which falls on September 27 in India. The underpaid order and one copy of ORD-1001 are excluded. The included report is a static export of the five-file scenario. Download the HTML to view it outside GitHub.
+
+## Design decisions
+
+- **Bronze** stores one UTF-8 XML document per row with a SHA-256 digest and source. The local runner checks immutable file names. Databricks uses checkpointed Structured Streaming with Auto Loader in binary file mode and an AvailableNow trigger. Whole documents preserve empty and malformed envelopes for inspection.
+- **Silver** parses `Transactions/Transaction` with Spark's native `from_xml`. It validates identity, timestamp with offset, positive quantities, nonnegative line amounts, INR tenders and every declared total. Amounts use fixed-point decimals, with reconciliation in integer paise. The supported example is [here](data/inbox/retail_txn_0001.xml). The older TransactionID/StoreID format lacks the required fields and goes to quarantine.
+- **Replay policy** assumes globally unique order IDs. Equal business payloads keep the first source by lexical path, hash and position. The retry can sort before the original. All valid versions of a conflicting ID are withheld until investigated. Invalid rows never win. Each rejected row carries its first failure reason and a link to Bronze.
+- **Gold** groups accepted order headers by store ID and Indian business date. Joining items directly to payments would multiply amounts on split tenders. Merchandise less discounts plus tax equals collected INR. Refunds, cancellations and foreign currencies are outside this contract.
+- **Privacy** keeps raw customer details in restricted Bronze. Silver projects the customer ID only. Gold contains store-level metrics. Use synthetic data locally.
+
+## Inspect and test
+
+```powershell
+python -m pytest -q
+ruff check .
+ruff format --check .
+python -c "from deltalake import DeltaTable; print(DeltaTable('lakehouse/gold/daily_store_sales',version=0).to_pyarrow_table(engine='datafusion').to_pylist())"
 ```
 
----
+Tests use temporary Delta tables. They cover time travel, repeat processing, changed filenames' contents, multi-order documents, invalid XML, overspecified precision, invalid quantities, mixed currencies, conflicting orders and the exported report. GitHub Actions runs these checks on pushes and pull requests.
 
-## ☁️ Run on Databricks
+## Operating limits
 
-1. Run `notebooks/00_setup_unity_catalog.sql` → creates catalog/schema (`retail.core`).
-2. Run `notebooks/01_create_uc_tables.sql` → creates Bronze, Silver, Gold tables.
-3. Update `conf/config.yaml` with **ABFSS paths** + **Unity Catalog** config.
-4. Submit job:
-   ```bash
-   python src/streaming_job.py --env databricks --trigger availableNow
-   ```
+The landing step is incremental. Silver and Gold rebuild from the Bronze snapshot after ingestion, so late orders and conflicting versions can change historical dates. Replays produce equivalent rows and new Delta versions. Each table commits separately. Run one writer and consume outputs only after the job succeeds. Rerun after a partial failure.
 
----
-
-## 🧑‍💻 OOP Concepts Used
-
-- **Abstraction** – `base.py` defines `SourceReader`, `Transformer`, `SinkWriter`.
-- **Inheritance** – `XMLAutoLoaderReader(SourceReader)` implements XML ingestion.
-- **Decorators** (`utils/decorators.py`):
-  - `@with_logging` → adds structured logs
-  - `@log_time` → measures execution time
-  - `@ensure_schema` → validates expected schema during transformations
-
----
-
-## 🔄 Data Mapping
-
-- **Orders (Silver)** → flatten customer, store, totals.
-- **Line Items (Silver)** → explode `items.item`, compute:
-  ```
-  line_subtotal = qty * unit_price
-  line_total = line_subtotal - discount + tax
-  ```
-- **Payments (Silver)** → explode `payments.payment`.
-- **Gold (Aggregates)**:
-  - Daily revenue, discounts, taxes
-  - Grouped by `store_id` and `event_date`
-
----
-
-## 📊 Sample Outputs
-
-### 🔹 Bronze Layer (semi-structured)
-```text
-+--------+--------------------+-------+--------------------+--------------------+
-|order_id|order_ts            |channel|store               |customer            |
-+--------+--------------------+-------+--------------------+--------------------+
-|ORD-1001|2025-09-26T10:15:30Z|STORE  |{ST-001, Indira... }|{CUST-777, Anita...}|
-...
-```
-
-### 🔸 Silver – Orders
-```text
-+--------+-------------------+-------+--------+-----------+----------+---------+-----------+
-|order_id|order_ts           |channel|store_id|store_name |store_city|subtotal |grand_total|
-+--------+-------------------+-------+--------+-----------+----------+---------+-----------+
-|ORD-1001|2025-09-26 10:15:30|STORE  |ST-001  |Indira Nagar|Bengaluru|441.0    |446.0      |
-|ORD-1002|2025-09-26 11:05:45|ONLINE |WEB-INDIA|Web        |Remote   |135.0    |141.08     |
-```
-
-### 🔸 Silver – Line Items
-```text
-+--------+--------+----------------+---+----------+--------+----+-------------+-----------+
-|order_id|item_sku|item_name       |qty|unit_price|discount|tax |line_subtotal|line_total |
-+--------+--------+----------------+---+----------+--------+----+-------------+-----------+
-|ORD-1001|SKU-001 |Organic Apples  |2  |120.5     |10.0    |5.0 |241.0        |236.0      |
-|ORD-1001|SKU-002 |Almond Milk     |1  |200.0     |0.0     |10.0|200.0        |210.0      |
-|ORD-1002|SKU-003 |Whole Wheat...  |3  |45.0      |0.0     |6.08|135.0        |141.08     |
-```
-
-### 🔸 Silver – Payments
-```text
-+--------+------+--------+-------+
-|order_id|method|amount  |currency|
-+--------+------+--------+-------+
-|ORD-1001|CARD  |446.0   |INR    |
-|ORD-1002|UPI   |141.08  |INR    |
-```
-
-### 🟡 Gold – Daily Store Sales
-```text
-+----------+--------+------------+-------+---------+------+--------------+----------+-----------+
-|event_date|store_id|store_city  |state  |country  |orders|gross_revenue |discounts |tax_collected|
-+----------+--------+------------+-------+---------+------+--------------+----------+-----------+
-|2025-09-26|ST-001  |Bengaluru   |KA     |IN       |1     |446.0         |10.0      |15.0       |
-|2025-09-26|WEB-INDIA|Remote     |NA     |IN       |1     |141.08        |0.0       |6.08       |
-```
-
----
-
-## 🧪 Testing
-
-Run unit tests with PyTest:
-```bash
-pytest tests/
-```
-
----
-
-## 📘 References
-
-- [Databricks Auto Loader](https://docs.databricks.com/ingestion/auto-loader/index.html)  
-- [Delta Lake](https://delta.io/)  
-- [Unity Catalog](https://learn.microsoft.com/azure/databricks/data-governance/unity-catalog/)  
-- [Medallion Architecture](https://learn.microsoft.com/azure/databricks/lakehouse/medallion-architecture)
-
----
-
-✨ With this project, you have a **ready-to-use retail XML pipeline** that is modular, OOP-driven, Databricks-ready, and includes **realistic sample outputs**.
+The local adapter collects small fixtures on the driver. Databricks writes distributed DataFrames. For larger histories, track affected IDs, merge order changes and recompute affected store-days, including the old date of a corrected order. Benchmark before making throughput claims. Raw XML preserves additional fields for future schema changes. Promote new fields deliberately through the parser, tests and a Delta migration.
